@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="fil">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gumawa ng Test Order</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="page">
+  <section class="card" style="display:grid; gap:12px">
+    <h1>Gumawa ng test order</h1>
+    <p class="muted small">
+      Para sa pagsubok lang ito. Sa totoong app mo, ang backend mo ang tatawag ng
+      <code>POST /api/orders</code> at ibibigay ang dalawang link sa customer at rider.
+    </p>
+    <label>API key (kung naka-set sa server)
+      <input type="text" id="key" autocomplete="off" placeholder="Iwanang blangko kung wala">
+    </label>
+    <label>Order
+      <input type="text" id="item" value="1 Jollibee Chickenjoy Bucket">
+    </label>
+    <label>Pangalan ng customer
+      <input type="text" id="cust" value="Juan Dela Cruz">
+    </label>
+    <div>
+      <div class="row" style="justify-content: space-between; margin-bottom: 6px">
+        <strong class="small">Destinasyon (i-tap ang mapa)</strong>
+        <button class="secondary" id="mine" style="padding:6px 12px">Gamitin ang location ko</button>
+      </div>
+      <div id="map" class="map" style="height: 280px"></div>
+    </div>
+    <button id="create">Gumawa ng order</button>
+    <p id="err" class="small" style="color: var(--warn)" role="alert"></p>
+  </section>
+
+  <section class="card" id="result" hidden style="gap:12px">
+    <h2>Handa na ang mga link</h2>
+    <div>
+      <p class="small"><strong>Para sa customer</strong> (tingnan ang rider sa mapa)</p>
+      <div class="link-box"><code id="cu"></code><button id="cuCopy" class="secondary">Kopyahin</button><a id="cuOpen" target="_blank" rel="noopener">Buksan</a></div>
+    </div>
+    <div>
+      <p class="small"><strong>Para sa rider</strong> (dito niya papayagan ang location)</p>
+      <div class="link-box"><code id="ru"></code><button id="ruCopy" class="secondary">Kopyahin</button><a id="ruOpen" target="_blank" rel="noopener">Buksan</a></div>
+    </div>
+    <p class="small muted">Buksan ang rider link sa phone o sa isa pang tab, pindutin ang "I-share ang location ko" (o ang simulation), tapos panoorin ang customer link.</p>
+  </section>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const map = L.map('map').setView([14.5995, 120.9842], 13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '&copy; OpenStreetMap contributors',
+  }).addTo(map);
+  let pin = L.marker(map.getCenter(), { draggable: true }).addTo(map);
+  map.on('click', (e) => pin.setLatLng(e.latlng));
+
+  $('#mine').addEventListener('click', () => {
+    if (!navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      (p) => { const ll = [p.coords.latitude, p.coords.longitude]; pin.setLatLng(ll); map.setView(ll, 16); },
+      () => { $('#err').textContent = 'Hindi makuha ang location mo. I-tap na lang ang mapa.'; }
+    );
+  });
+
+  function fill(prefix, url) {
+    $('#' + prefix).textContent = url;
+    $('#' + prefix + 'Open').href = url;
+    $('#' + prefix + 'Copy').onclick = async (e) => {
+      try { await navigator.clipboard.writeText(url); e.target.textContent = 'Nakopya!'; }
+      catch { e.target.textContent = 'Piliin at kopyahin'; }
+    };
+  }
+
+  $('#create').addEventListener('click', async () => {
+    $('#err').textContent = '';
+    const ll = pin.getLatLng();
+    try {
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...($('#key').value ? { 'x-api-key': $('#key').value } : {}) },
+        body: JSON.stringify({
+          item: $('#item').value, customerName: $('#cust').value,
+          dest: { lat: ll.lat, lng: ll.lng, label: '' },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.status);
+      fill('cu', data.customerUrl); fill('ru', data.riderUrl);
+      $('#result').hidden = false;
+      $('#result').scrollIntoView({ behavior: 'smooth' });
+    } catch (e) { $('#err').textContent = 'Hindi nagawa ang order: ' + e.message; }
+  });
+})();
+</script>
+</body>
+</html>

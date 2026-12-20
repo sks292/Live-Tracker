@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="fil">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rider: I-share ang Location</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="page">
+  <section class="card" style="display:grid; gap:6px">
+    <h1 id="title">Delivery</h1>
+    <p class="muted" id="dest"></p>
+    <p><span class="pill" id="statusPill">—</span></p>
+  </section>
+
+  <section class="card" style="display:grid; gap:12px">
+    <h2>Location sharing</h2>
+    <p class="muted small">
+      Makikita ng customer kung nasaan ka habang hindi pa na-deliver ang order.
+      Titigil ang pag-share kapag pinindot mo ang "Na-deliver na" o "Itigil".
+    </p>
+    <div class="row">
+      <button id="start" class="grow">I-share ang location ko</button>
+      <button id="stop" class="secondary" disabled>Itigil</button>
+    </div>
+    <p id="gps" class="small muted" role="status">Hindi pa nagsisimula.</p>
+  </section>
+
+  <section class="card" style="display:grid; gap:10px">
+    <h2>Status ng order</h2>
+    <div class="row">
+      <button id="onway" class="secondary grow">Papunta na ako</button>
+      <button id="done" class="grow">Na-deliver na</button>
+    </div>
+  </section>
+
+  <section class="card" style="display:grid; gap:10px">
+    <h2>Pang-test (walang GPS)</h2>
+    <p class="muted small">Gumagalaw ang rider papunta sa destinasyon para makita mo kung paano gumagana sa customer page.</p>
+    <button id="sim" class="secondary">Simulan ang simulation</button>
+  </section>
+</main>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const id = qs.get('o'), token = qs.get('t');
+  const $ = (s) => document.querySelector(s);
+  const api = `/api/orders/${encodeURIComponent(id || '')}`;
+  const labels = { preparing: 'Hinahanda', on_the_way: 'Papunta na', delivered: 'Na-deliver' };
+
+  let order = null, watchId = null, wakeLock = null, lastSent = 0, simTimer = null;
+
+  if (!id || !token) {
+    $('#title').textContent = 'Mali ang link';
+    $('#start').disabled = true; $('#sim').disabled = true; $('#onway').disabled = true; $('#done').disabled = true;
+    return;
+  }
+
+  function setStatusPill(s) {
+    const p = $('#statusPill');
+    p.textContent = labels[s] || s;
+    p.className = 'pill' + (s === 'delivered' ? ' ok' : '');
+  }
+
+  async function post(path, body) {
+    const res = await fetch(api + path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-rider-token': token },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.status);
+    return res.json();
+  }
+
+  async function sendLocation(c) {
+    const now = Date.now();
+    if (now - lastSent < 2000) return; // max isang update kada 2 segundo
+    lastSent = now;
+    try {
+      await post('/location', {
+        lat: c.latitude, lng: c.longitude,
+        heading: c.heading, speed: c.speed, accuracy: c.accuracy,
+      });
+      $('#gps').textContent = `Nagsi-share • ±${Math.round(c.accuracy || 0)} m • ${new Date().toLocaleTimeString('fil-PH')}`;
+    } catch (e) {
+      $('#gps').textContent = `Hindi maipadala (${e.message}). Susubukan ulit.`;
+    }
+  }
+
+  async function keepAwake() {
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+  }
+
+  function startSharing() {
+    if (!('geolocation' in navigator)) {
+      $('#gps').textContent = 'Walang GPS support ang browser na ito.';
+      return;
+    }
+    $('#gps').textContent = 'Hinihingi ang pahintulot sa location…';
+    watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        $('#start').disabled = true; $('#stop').disabled = false;
+        sendLocation(pos.coords);
+      },
+      (err) => {
+        const msg = {
+          1: 'Hindi pinayagan ang location. I-allow ito sa browser/phone settings at subukan ulit.',
+          2: 'Hindi makuha ang location. Lumabas sa open area o i-on ang GPS.',
+          3: 'Natagalan ang GPS. Subukan ulit.',
+        }[err.code] || 'May problema sa GPS.';
+        $('#gps').textContent = msg;
+        if (err.code === 1) stopSharing(true);
+      },
+      { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 }
+    );
+    keepAwake();
+    // Kung sa HTTP (hindi HTTPS) nakabukas, hindi gagana ang GPS. Paalala:
+    if (!window.isSecureContext) {
+      $('#gps').textContent = 'Kailangan ng HTTPS para gumana ang GPS (maliban sa localhost).';
+    }
+  }
+
+  function stopSharing(keepMsg) {
+    if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    clearInterval(simTimer); simTimer = null;
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    $('#start').disabled = false; $('#stop').disabled = true; $('#sim').disabled = false;
+    if (!keepMsg) $('#gps').textContent = 'Huminto ang pag-share.';
+  }
+
+  async function setStatus(s) {
+    try {
+      await post('/status', { status: s });
+      setStatusPill(s);
+      if (s === 'delivered') stopSharing();
+    } catch (e) { $('#gps').textContent = `Hindi na-update ang status (${e.message}).`; }
+  }
+
+  // Simulation: gumagalaw ang rider mula ~1.5 km ang layo papunta sa destinasyon.
+  function startSim() {
+    if (!order) return;
+    const dest = order.dest;
+    let lat = dest.lat + 0.011, lng = dest.lng - 0.008;
+    const steps = 60; let i = 0;
+    const dLat = (dest.lat - lat) / steps, dLng = (dest.lng - lng) / steps;
+    $('#sim').disabled = true; $('#stop').disabled = false;
+    setStatus('on_the_way');
+    simTimer = setInterval(() => {
+      i++; lat += dLat; lng += dLng;
+      lastSent = 0;
+      sendLocation({ latitude: lat, longitude: lng, heading: null, speed: 8, accuracy: 5 });
+      $('#gps').textContent = `Simulation: hakbang ${i}/${steps}`;
+      if (i >= steps) { clearInterval(simTimer); simTimer = null; $('#gps').textContent = 'Dumating na sa destinasyon (simulation).'; }
+    }, 1500);
+  }
+
+  $('#start').addEventListener('click', startSharing);
+  $('#stop').addEventListener('click', () => stopSharing());
+  $('#onway').addEventListener('click', () => setStatus('on_the_way'));
+  $('#done').addEventListener('click', () => setStatus('delivered'));
+  $('#sim').addEventListener('click', startSim);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && watchId !== null) keepAwake();
+  });
+
+  fetch(api).then((r) => (r.ok ? r.json() : Promise.reject())).then((o) => {
+    order = o;
+    $('#title').textContent = o.item;
+    $('#dest').textContent = (o.customerName ? o.customerName + ' • ' : '') + (o.dest.label || `${o.dest.lat.toFixed(5)}, ${o.dest.lng.toFixed(5)}`);
+    setStatusPill(o.status);
+  }).catch(() => { $('#title').textContent = 'Hindi nahanap ang order'; });
+})();
+</script>
+</body>
+</html>

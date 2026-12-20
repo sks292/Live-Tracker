@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="fil">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Subaybayan ang Order</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="style.css">
+<style>
+  body { display: flex; flex-direction: column; }
+  #map { flex: 1 1 auto; min-height: 280px; border-radius: 0; border: 0; }
+  .sheet {
+    flex: 0 0 auto; background: var(--surface); border-top: 1px solid var(--line);
+    padding: 14px 16px calc(14px + env(safe-area-inset-bottom, 0px));
+    display: grid; gap: 12px; max-width: 720px; width: 100%; margin: 0 auto;
+  }
+  .eta { font-size: 1.6rem; font-weight: 800; }
+  .recenter { position: absolute; right: 12px; top: 12px; z-index: 500; padding: 8px 12px; }
+  .mapwrap { position: relative; flex: 1 1 auto; display: flex; min-height: 280px; }
+</style>
+</head>
+<body>
+  <div class="mapwrap">
+    <div id="map" class="map"></div>
+    <button id="recenter" class="recenter secondary" style="background:var(--surface)">Sundan ang rider</button>
+  </div>
+
+  <section class="sheet" aria-live="polite">
+    <div class="row" style="justify-content: space-between">
+      <div>
+        <div class="eta" id="eta">Hinihintay ang rider…</div>
+        <div class="muted small" id="sub"></div>
+      </div>
+      <span class="pill" id="live"><span class="live-dot off"></span>Offline</span>
+    </div>
+    <ol class="steps" id="steps">
+      <li data-s="preparing">Hinahanda</li>
+      <li data-s="on_the_way">Papunta na</li>
+      <li data-s="delivered">Na-deliver</li>
+    </ol>
+    <p class="small muted" id="item"></p>
+  </section>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(() => {
+  const id = new URLSearchParams(location.search).get('o');
+  const $ = (s) => document.querySelector(s);
+  if (!id) { $('#eta').textContent = 'Walang order ID sa link.'; return; }
+
+  const map = L.map('map', { zoomControl: true }).setView([14.5995, 120.9842], 13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap contributors',
+  }).addTo(map);
+
+  const riderIcon = L.divIcon({ className: '', html: '<div class="rider-pin">🛵</div>', iconSize: [34, 34], iconAnchor: [17, 17] });
+  const destIcon = L.divIcon({ className: '', html: '<div class="dest-pin">📍</div>', iconSize: [34, 34], iconAnchor: [17, 32] });
+
+  let order = null, riderMarker = null, destMarker = null, trailLine = null;
+  let lastRider = null, follow = true, raf = 0, firstFit = true;
+
+  // ---------- helpers ----------
+  const R = 6371000;
+  const rad = (d) => (d * Math.PI) / 180;
+  function distance(a, b) {
+    const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+  const fmtDist = (m) => (m < 1000 ? `${Math.round(m / 10) * 10} m` : `${(m / 1000).toFixed(1)} km`);
+
+  function animateTo(target) {
+    if (!riderMarker) return;
+    const from = riderMarker.getLatLng();
+    const start = performance.now(), dur = 1000;
+    cancelAnimationFrame(raf);
+    const step = (t) => {
+      const k = Math.min(1, (t - start) / dur);
+      riderMarker.setLatLng([from.lat + (target.lat - from.lat) * k, from.lng + (target.lng - from.lng) * k]);
+      if (k < 1) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+  }
+
+  // ---------- render ----------
+  function renderStatic() {
+    $('#item').textContent = order.item + (order.customerName ? ` • para kay ${order.customerName}` : '');
+    const order3 = ['preparing', 'on_the_way', 'delivered'];
+    const idx = order3.indexOf(order.status);
+    document.querySelectorAll('#steps li').forEach((li, i) => li.classList.toggle('done', i <= idx));
+    if (!destMarker) {
+      destMarker = L.marker([order.dest.lat, order.dest.lng], { icon: destIcon }).addTo(map);
+      map.setView([order.dest.lat, order.dest.lng], 15);
+    }
+    if (order.dest.label) destMarker.bindTooltip(order.dest.label);
+  }
+
+  function renderRider() {
+    const live = $('#live');
+    if (order.status === 'delivered') {
+      $('#eta').textContent = 'Na-deliver na ang order mo 🎉';
+      $('#sub').textContent = 'Tapos na ang pagsubaybay.';
+      live.innerHTML = '<span class="live-dot off"></span>Tapos na';
+      live.className = 'pill ok';
+      if (riderMarker) { map.removeLayer(riderMarker); riderMarker = null; }
+      if (trailLine) { map.removeLayer(trailLine); trailLine = null; }
+      return;
+    }
+    const r = order.rider;
+    if (!r) {
+      $('#eta').textContent = order.status === 'preparing' ? 'Hinahanda pa ang order' : 'Hinihintay ang location ng rider…';
+      $('#sub').textContent = 'Lalabas dito ang rider kapag in-on niya ang location sharing.';
+      live.innerHTML = '<span class="live-dot off"></span>Offline';
+      live.className = 'pill';
+      return;
+    }
+    const d = distance(r, order.dest);
+    const mps = r.speed && r.speed > 1.5 ? r.speed : 5.5; // ~20 km/h kung walang speed
+    const mins = Math.max(1, Math.round(d / mps / 60));
+    $('#eta').textContent = d < 60 ? 'Nandiyan na ang rider!' : `~${mins} min`;
+    $('#sub').textContent = `${fmtDist(d)} ang layo mula sa iyo`;
+    const age = (Date.now() - r.ts) / 1000;
+    const stale = age > 30;
+    live.innerHTML = `<span class="live-dot ${stale ? 'off' : ''}"></span>${stale ? 'Nawalan ng signal' : 'Live'}`;
+    live.className = 'pill ' + (stale ? 'warn' : 'ok');
+  }
+
+  function placeRider(r, animate) {
+    const ll = [r.lat, r.lng];
+    if (!riderMarker) {
+      riderMarker = L.marker(ll, { icon: riderIcon, zIndexOffset: 1000 }).addTo(map);
+    } else if (animate) {
+      animateTo({ lat: r.lat, lng: r.lng });
+    } else {
+      riderMarker.setLatLng(ll);
+    }
+    if (firstFit) {
+      map.fitBounds(L.latLngBounds([ll, [order.dest.lat, order.dest.lng]]), { padding: [60, 60], maxZoom: 17 });
+      firstFit = false;
+    } else if (follow && !map.getBounds().contains(ll)) {
+      map.panTo(ll);
+    }
+  }
+
+  function drawTrail(points) {
+    if (!trailLine) trailLine = L.polyline(points, { color: '#ee4d2d', weight: 4, opacity: 0.7 }).addTo(map);
+    else trailLine.setLatLngs(points);
+  }
+
+  // ---------- live stream ----------
+  function connect() {
+    const es = new EventSource(`/api/orders/${encodeURIComponent(id)}/stream`);
+    es.addEventListener('order', (e) => {
+      order = JSON.parse(e.data);
+      renderStatic();
+      if (order.rider) { placeRider(order.rider, false); drawTrail(order.trail || []); }
+      renderRider();
+    });
+    es.addEventListener('loc', (e) => {
+      if (!order) return;
+      order.rider = JSON.parse(e.data);
+      order.trail = order.trail || [];
+      order.trail.push([order.rider.lat, order.rider.lng]);
+      placeRider(order.rider, true);
+      drawTrail(order.trail);
+      renderRider();
+    });
+    es.onerror = () => {
+      $('#live').innerHTML = '<span class="live-dot off"></span>Kumukonekta…';
+      $('#live').className = 'pill warn';
+    };
+  }
+
+  $('#recenter').addEventListener('click', () => {
+    follow = true;
+    if (riderMarker) map.setView(riderMarker.getLatLng(), Math.max(map.getZoom(), 16));
+  });
+  map.on('dragstart', () => { follow = false; });
+
+  // I-refresh ang "Nawalan ng signal" kahit walang bagong data.
+  setInterval(() => { if (order && order.rider) renderRider(); }, 5000);
+
+  fetch(`/api/orders/${encodeURIComponent(id)}`)
+    .then((r) => (r.ok ? r.json() : Promise.reject()))
+    .then(() => connect())
+    .catch(() => { $('#eta').textContent = 'Hindi nahanap ang order na ito.'; });
+})();
+</script>
+</body>
+</html>

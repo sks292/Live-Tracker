@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: live-delivery-tracker
+    runtime: node
+    plan: free
+    buildCommand: "echo no build needed"
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: API_KEY
+        generateValue: true
